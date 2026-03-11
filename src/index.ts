@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-   
+
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -121,9 +121,9 @@ async function withConnection<T>(
 // ============================================================
 
 server.tool(
-  "get_view_hierarchy", "获取 iOS App 的完整视图层级树",
+  "get_view_hierarchy", "获取 iOS App 的视图层级树。建议先用较小的 maxDepth（如 3~5）查看概览，再用 get_children 按需展开感兴趣的节点，避免一次性加载过多数据消耗 token。",
   {
-    maxDepth: z.number().optional().describe("最大遍历深度"),
+    maxDepth: z.number().optional().describe("最大遍历深度，默认 8，建议先用 3~5 看概览"),
     collapseSystemViews: z.boolean().optional().describe("是否折叠系统视图，默认 true"),
   },
   async ({ maxDepth, collapseSystemViews }) =>
@@ -162,6 +162,12 @@ server.tool(
   "get_vc_hierarchy", "获取 ViewController 层级结构",
   {},
   async () => withConnection("获取 VC 层级", () => bridge.getVCHierarchy())
+);
+
+server.tool(
+  "get_children", "按需加载某个视图的直接子视图（只返回一层）。适合在 get_view_hierarchy 中看到被截断（truncated）的节点时，逐层展开查看，避免一次性加载过多数据。",
+  { address: z.string().describe("父视图的内存地址，如 '0x7f8b2c00a400'") },
+  async ({ address }) => withConnection("获取子视图", () => bridge.getChildren(address))
 );
 
 server.tool(
