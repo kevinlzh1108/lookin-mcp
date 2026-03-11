@@ -1,0 +1,52 @@
+{
+  "name": "@kevinli1108/lookin-mcp",
+  "version": "1.0.2",
+  "description": "MCP server for iOS UI debugging - inspect view hierarchy, diagnose layout issues via AI",
+  "main": "dist/index.js",
+  "type": "module",
+  "bin": {
+    "lookin-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "start": "node dist/index.js",
+    "dev": "tsc && node dist/index.js",
+    "test": "./test-server.sh",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "ios",
+    "lookin",
+    "debug",
+    "ui",
+    "view-hierarchy",
+    "xcode",
+    "uikit",
+    "model-context-protocol"
+  ],
+  "author": "renektonli",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.3",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicklama/lookin-mcp.git"
+  },
+  "files": [
+    "dist/",
+    "ios-bridge/",
+    "README.md",
+    "QUICKSTART.md"
+  ]
+}
