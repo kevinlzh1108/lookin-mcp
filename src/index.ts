@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-
+   
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -11,7 +11,7 @@ import { USBProxy } from "./usb-proxy.js";
 // ============================================================
 const host = process.env.LOOKIN_HOST || "127.0.0.1";
 const port = process.env.LOOKIN_PORT ? parseInt(process.env.LOOKIN_PORT) : 56780;
-const autoUSB = process.env.LOOKIN_USB === "true";
+const autoUSB = process.env.LOOKIN_USB !== "false"; // 默认开启，设置 LOOKIN_USB=false 可关闭
 
 const bridge = new LookinBridge(host, port);
 let usbProxy = new USBProxy({ localPort: port, devicePort: port });
@@ -237,12 +237,30 @@ server.tool("list_usb_devices", "列出 USB 连接的 iOS 设备", {},
 );
 
 // ============================================================
+// 启动时预连接（后台，不阻塞 MCP 服务）
+// ============================================================
+
+/** 预连接：MCP 启动后立即在后台尝试建立连接 */
+async function preConnect(): Promise<void> {
+  try {
+    const conn = await smartConnect();
+    console.error(`[lookin-mcp] 预连接成功 (${conn.method}, session: ${conn.sessionId.substring(0, 8)}...)`);
+  } catch (error) {
+    // 预连接失败不影响 MCP 服务，工具调用时会再次尝试
+    console.error(`[lookin-mcp] 预连接未成功，将在首次工具调用时重试`);
+  }
+}
+
+// ============================================================
 // 启动
 // ============================================================
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[lookin-mcp] Server started (auto-connect, session tracking)");
+
+  // 后台预连接，不阻塞 MCP 服务注册
+  preConnect();
 }
 
 main().catch((error) => {
