@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "lookin-mcp": {
-      "command": "node",
-      "args": ["/Users/renektonli/code/lookin-mcp/dist/index.js"]
+      "command": "npx",
+      "args": [
+        "-y",
+        "@kevinli1108/lookin-mcp"
+      ]
     }
   }
 }

@@ -10,10 +10,11 @@ import { USBProxy } from "./usb-proxy.js";
 // 配置
 // ============================================================
 const host = process.env.LOOKIN_HOST || "127.0.0.1";
-const port = process.env.LOOKIN_PORT ? parseInt(process.env.LOOKIN_PORT) : 56780;
-const autoUSB = process.env.LOOKIN_USB !== "false"; // 默认开启，设置 LOOKIN_USB=false 可关闭
+const portNumber = z.number().int().min(1).max(65535);
+const port = portNumber.parse(Number(process.env.LOOKIN_PORT ?? 56780));
+const autoUSB = process.env.LOOKIN_USB !== "false" && host === "127.0.0.1"; // 默认开启，设置 LOOKIN_USB=false 可关闭
 
-const bridge = new LookinBridge(host, port);
+const bridge = new LookinBridge(host, port, process.env.LOOKIN_TOKEN);
 let usbProxy = new USBProxy({ localPort: port, devicePort: port });
 
 // 会话追踪：检测 App 是否重启
@@ -43,7 +44,22 @@ interface ConnectResult {
  * 3. 有 USB 设备 → 新建 iproxy
  * 4. 全部失败 → 详细错误
  */
-async function smartConnect(): Promise<ConnectResult> {
+// 自动重连合并为一次；手动启动、停止与自动连接不交叉修改代理。
+let connectionTail: Promise<unknown> = Promise.resolve();
+function serializeConnection<T>(fn: () => Promise<T> | T): Promise<T> {
+  const task = connectionTail.then(fn);
+  connectionTail = task.catch(() => {});
+  return task;
+}
+
+let inFlight: Promise<ConnectResult> | undefined;
+function smartConnect(): Promise<ConnectResult> {
+  if (!inFlight) inFlight = serializeConnection(connectOnce).finally(() => { inFlight = undefined; });
+  return inFlight;
+}
+
+async function connectOnce(): Promise<ConnectResult> {
+  let usbError: string | undefined;
   // 策略 1: 直连
   try {
     const info = await bridge.pingWithInfo();
@@ -64,11 +80,11 @@ async function smartConnect(): Promise<ConnectResult> {
       const restarted = lastSessionId !== null && lastSessionId !== info.sessionId;
       lastSessionId = info.sessionId;
       return { method: "usb-restart", appRestarted: restarted, sessionId: info.sessionId };
-    } catch {}
+    } catch (error) { usbError = String(error); }
   }
 
   // 策略 3: 新建 USB 转发（不依赖 idevice_id，直接尝试 iproxy）
-  if (autoUSB && USBProxy.isAvailable()) {
+  if (autoUSB && !usbProxy.isRunning && USBProxy.isAvailable()) {
     try {
       usbProxy.stop();
       usbProxy = new USBProxy({ localPort: port, devicePort: port });
@@ -77,9 +93,10 @@ async function smartConnect(): Promise<ConnectResult> {
       bridge.setPort(port);
       await sleep(300);
       const info = await bridge.pingWithInfo();
+      const restarted = lastSessionId !== null && lastSessionId !== info.sessionId;
       lastSessionId = info.sessionId;
-      return { method: "usb-new", appRestarted: lastSessionId !== null, sessionId: info.sessionId };
-    } catch {}
+      return { method: "usb-new", appRestarted: restarted, sessionId: info.sessionId };
+    } catch (error) { usbError = String(error); }
   }
 
   // 全部失败
@@ -89,6 +106,7 @@ async function smartConnect(): Promise<ConnectResult> {
   if (!hasIproxy) {
     msg += "❌ 未安装 iproxy（真机需要）→ brew install libimobiledevice\n\n";
   }
+  if (usbError) msg += `USB 转发：${usbError}\n\n`;
   msg += "请检查:\n";
   msg += "  1. iPhone 已通过 USB 连接到 Mac 并信任此电脑\n";
   msg += "  2. Xcode 已 Run，App 完全启动\n";
@@ -123,16 +141,17 @@ async function withConnection<T>(
 server.tool(
   "get_view_hierarchy", "获取 iOS App 的视图层级树。建议先用较小的 maxDepth（如 3~5）查看概览，再用 get_children 按需展开感兴趣的节点，避免一次性加载过多数据消耗 token。",
   {
-    maxDepth: z.number().optional().describe("最大遍历深度，默认 8，建议先用 3~5 看概览"),
+    maxDepth: z.number().int().min(0).max(20).optional().describe("最大遍历深度，默认 8，建议先用 3~5 看概览"),
+    maxNodes: z.number().int().min(1).max(2000).optional().describe("最多返回节点数，默认 500"),
     collapseSystemViews: z.boolean().optional().describe("是否折叠系统视图，默认 true"),
   },
-  async ({ maxDepth, collapseSystemViews }) =>
-    withConnection("获取视图层级", () => bridge.getViewHierarchy(maxDepth, collapseSystemViews ?? true))
+  async ({ maxDepth, collapseSystemViews, maxNodes }) =>
+    withConnection("获取视图层级", () => bridge.getViewHierarchy(maxDepth, collapseSystemViews ?? true, maxNodes))
 );
 
 server.tool(
   "inspect_view", "查看某个视图的详细属性（frame、约束、背景色等）",
-  { address: z.string().describe("视图内存地址，如 '0x7f8b2c00a400'") },
+  { address: z.string().describe("视图 ID（从工具结果获取）") },
   async ({ address }) => withConnection("查看视图", () => bridge.inspectView(address))
 );
 
@@ -166,13 +185,16 @@ server.tool(
 
 server.tool(
   "get_children", "按需加载某个视图的直接子视图（只返回一层）。适合在 get_view_hierarchy 中看到被截断（truncated）的节点时，逐层展开查看，避免一次性加载过多数据。",
-  { address: z.string().describe("父视图的内存地址，如 '0x7f8b2c00a400'") },
-  async ({ address }) => withConnection("获取子视图", () => bridge.getChildren(address))
+  {
+    address: z.string().describe("父视图 ID"),
+    offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  },
+  async ({ address, offset, limit }) => withConnection("获取子视图", () => bridge.getChildren(address, offset, limit))
 );
 
 server.tool(
   "check_connection", "检查与 iOS App 的连接状态",
-  {},
   async () => {
     try {
       const conn = await smartConnect();
@@ -198,11 +220,11 @@ server.tool(
 server.tool(
   "start_usb_proxy", "手动启动/重启 USB 端口转发",
   {
-    localPort: z.number().optional().describe("本地端口，默认 56780"),
-    devicePort: z.number().optional().describe("设备端口，默认 56780"),
+    localPort: portNumber.optional().describe("本地端口，默认 56780"),
+    devicePort: portNumber.optional().describe("设备端口，默认 56780"),
     udid: z.string().optional().describe("设备 UDID"),
   },
-  async ({ localPort, devicePort, udid }) => {
+  async ({ localPort, devicePort, udid }) => serializeConnection(async () => {
     try {
       usbProxy.stop();
       usbProxy = new USBProxy({ localPort: localPort ?? port, devicePort: devicePort ?? port, udid });
@@ -220,14 +242,14 @@ server.tool(
     } catch (error) {
       return { content: [{ type: "text" as const, text: `失败: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
     }
-  }
+  })
 );
 
-server.tool("stop_usb_proxy", "停止 USB 端口转发", {},
-  async () => ({ content: [{ type: "text" as const, text: usbProxy.stop() }] })
+server.tool("stop_usb_proxy", "停止 USB 端口转发",
+  async () => serializeConnection(() => ({ content: [{ type: "text" as const, text: usbProxy.stop() }] }))
 );
 
-server.tool("list_usb_devices", "列出 USB 连接的 iOS 设备", {},
+server.tool("list_usb_devices", "列出 USB 连接的 iOS 设备",
   async () => {
     if (!USBProxy.isAvailable()) {
       return { content: [{ type: "text" as const, text: "未安装 libimobiledevice → brew install libimobiledevice" }], isError: true };

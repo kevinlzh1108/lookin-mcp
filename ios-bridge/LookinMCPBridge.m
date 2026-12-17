@@ -13,6 +13,9 @@
 #import <objc/runtime.h>
 #import <ifaddrs.h>
 #import <arpa/inet.h>
+#import <sys/socket.h>
+#import <sys/time.h>
+#import <string.h>
 
 // ============================================================
 #pragma mark - 简易 HTTP Server
@@ -20,10 +23,13 @@
 
 @interface LKMCPHTTPServer : NSObject
 @property (nonatomic, assign) uint16_t port;
+@property (atomic, copy, nullable) NSString *wiFiToken;
+@property (nonatomic, readonly, getter=isRunning) BOOL running;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *routes;
 - (void)start;
 - (void)stop;
 - (void)GET:(NSString *)path handler:(NSDictionary * (^)(NSDictionary *params))handler;
+- (void)handleConnection:(CFSocketNativeHandle)nativeSocket token:(nullable NSString *)token;
 @end
 
 @implementation LKMCPHTTPServer {
@@ -47,12 +53,16 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     if (type != kCFSocketAcceptCallBack) return;
     LKMCPHTTPServer *server = (__bridge LKMCPHTTPServer *)info;
     CFSocketNativeHandle nativeSocket = *(CFSocketNativeHandle *)data;
+    NSString *token = server.wiFiToken;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [server handleConnection:nativeSocket];
+        [server handleConnection:nativeSocket token:token];
     });
 }
 
+- (BOOL)isRunning { return _socket != NULL; }
+
 - (void)start {
+    if (self.isRunning) return;
     CFSocketContext context = {0, (__bridge void *)self, NULL, NULL, NULL};
     _socket = CFSocketCreate(kCFAllocatorDefault, PF_INET, SOCK_STREAM, IPPROTO_TCP, kCFSocketAcceptCallBack, SocketCallback, &context);
     if (!_socket) { NSLog(@"[LookinMCP] Failed to create socket"); return; }
@@ -65,7 +75,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(self.port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(self.wiFiToken.length ? INADDR_ANY : INADDR_LOOPBACK);
 
     CFDataRef addressData = CFDataCreate(NULL, (UInt8 *)&addr, sizeof(addr));
     if (CFSocketSetAddress(_socket, addressData) != kCFSocketSuccess) {
@@ -77,10 +87,8 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     _source = CFSocketCreateRunLoopSource(kCFAllocatorDefault, _socket, 0);
     CFRunLoopAddSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
 
-    NSString *localIP = [self getWiFiIPAddress];
+    NSString *localIP = self.wiFiToken.length ? [self getWiFiIPAddress] : @"127.0.0.1";
     NSLog(@"[LookinMCP] HTTP Server started on http://%@:%d", localIP, self.port);
-    NSLog(@"[LookinMCP] 模拟器请用: http://127.0.0.1:%d", self.port);
-    NSLog(@"[LookinMCP] 真机请用:   http://%@:%d", localIP, self.port);
 }
 
 - (void)stop {
@@ -89,18 +97,51 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     NSLog(@"[LookinMCP] HTTP Server stopped");
 }
 
-- (void)handleConnection:(CFSocketNativeHandle)nativeSocket {
+- (void)handleConnection:(CFSocketNativeHandle)nativeSocket token:(nullable NSString *)token {
     @autoreleasepool {
         NSFileHandle *fh = [[NSFileHandle alloc] initWithFileDescriptor:nativeSocket closeOnDealloc:YES];
-        NSData *reqData = [fh availableData];
-        if (reqData.length == 0) { [fh closeFile]; return; }
+        struct timeval timeout = {2, 0};
+        setsockopt(nativeSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(nativeSocket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        int noSIGPIPE = 1;
+        setsockopt(nativeSocket, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, sizeof(noSIGPIPE));
+        NSMutableData *reqData = [NSMutableData data];
+        NSData *separator = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+        NSRange headerEnd = NSMakeRange(NSNotFound, 0);
+        while (reqData.length < 8192) {
+            char chunk[1024];
+            ssize_t n = recv(nativeSocket, chunk, MIN(sizeof(chunk), 8192 - reqData.length), 0);
+            if (n <= 0) break;
+            [reqData appendBytes:chunk length:(NSUInteger)n];
+            headerEnd = [reqData rangeOfData:separator options:0 range:NSMakeRange(0, reqData.length)];
+            if (headerEnd.location != NSNotFound) break;
+        }
+        if (headerEnd.location == NSNotFound) { [fh closeFile]; return; }
+        NSData *header = [reqData subdataWithRange:NSMakeRange(0, headerEnd.location)];
+        NSString *request = [[NSString alloc] initWithData:header encoding:NSUTF8StringEncoding];
+        NSArray<NSString *> *lines = [request componentsSeparatedByString:@"\r\n"];
+        NSArray<NSString *> *parts = [lines.firstObject componentsSeparatedByString:@" "];
+        if (parts.count != 3 || ![parts[0] isEqualToString:@"GET"]) {
+            [self writeResponse:@{@"error": @"Only GET is supported"} status:@"405 Method Not Allowed" to:fh];
+            return;
+        }
 
-        NSString *request = [[NSString alloc] initWithData:reqData encoding:NSUTF8StringEncoding];
-        NSArray *lines = [request componentsSeparatedByString:@"\r\n"];
-        if (lines.count == 0) { [fh closeFile]; return; }
-
-        NSArray *parts = [lines[0] componentsSeparatedByString:@" "];
-        if (parts.count < 2) { [fh closeFile]; return; }
+        if (token.length) {
+            NSString *auth = nil;
+            NSUInteger authCount = 0;
+            for (NSUInteger i = 1; i < lines.count; i++) {
+                NSString *line = lines[i];
+                NSRange colon = [line rangeOfString:@":"];
+                if (colon.location == NSNotFound) continue;
+                if ([[line substringToIndex:colon.location] caseInsensitiveCompare:@"Authorization"] != NSOrderedSame) continue;
+                authCount++;
+                auth = [[line substringFromIndex:NSMaxRange(colon)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            }
+            if (authCount != 1 || ![auth isEqualToString:[@"Bearer " stringByAppendingString:token]]) {
+                [self writeResponse:@{@"error": @"Authorization required"} status:@"401 Unauthorized" to:fh];
+                return;
+            }
+        }
 
         NSString *fullPath = parts[1];
         NSString *path = fullPath;
@@ -111,33 +152,48 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
             NSString *query = [fullPath substringFromIndex:qr.location + 1];
             for (NSString *pair in [query componentsSeparatedByString:@"&"]) {
                 NSArray *kv = [pair componentsSeparatedByString:@"="];
-                if (kv.count == 2) params[[kv[0] stringByRemovingPercentEncoding]] = [kv[1] stringByRemovingPercentEncoding];
+                if (kv.count == 2) {
+                    NSString *key = [kv[0] stringByRemovingPercentEncoding];
+                    NSString *value = [kv[1] stringByRemovingPercentEncoding];
+                    if (key && value) params[key] = value;
+                }
             }
         }
 
         NSDictionary * (^handler)(NSDictionary *) = self.routes[path];
-        NSData *responseData;
-
-        if (handler) {
-            __block NSDictionary *result = nil;
-            __block NSException *caught = nil;
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                @try { result = handler(params); }
-                @catch (NSException *e) { caught = e; }
-            });
-            if (caught) {
-                result = @{@"error": caught.reason ?: @"Unknown error"};
-            }
-            responseData = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
-        } else {
-            responseData = [NSJSONSerialization dataWithJSONObject:@{@"error": @"Not Found"} options:0 error:nil];
+        if (!handler) {
+            [self writeResponse:@{@"error": @"Not Found"} status:@"404 Not Found" to:fh];
+            return;
         }
+        __block NSDictionary *result = nil;
+        __block NSException *caught = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @try { result = handler(params); }
+            @catch (NSException *e) { caught = e; }
+        });
+        if (caught || !result) {
+            [self writeResponse:@{@"error": @"Bridge could not read the view data"} status:@"500 Internal Server Error" to:fh];
+        } else {
+            [self writeResponse:result status:result[@"error"] ? @"400 Bad Request" : @"200 OK" to:fh];
+        }
+    }
+}
 
-        NSString *resp = [NSString stringWithFormat:
-            @"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %lu\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            (unsigned long)responseData.length];
-        [fh writeData:[resp dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh writeData:responseData];
+- (void)writeResponse:(NSDictionary *)result status:(NSString *)status to:(NSFileHandle *)fh {
+    NSData *body = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
+    if (!body) {
+        status = @"500 Internal Server Error";
+        body = [@"{\"error\":\"Response encoding failed\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    NSString *head = [NSString stringWithFormat:
+        @"HTTP/1.1 %@\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %lu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status, (unsigned long)body.length];
+    @try {
+        [fh writeData:[head dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh writeData:body];
+    } @catch (__unused NSException *e) {
+        // 客户端已断开。
+    } @finally {
         [fh closeFile];
     }
 }
@@ -148,7 +204,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     if (getifaddrs(&interfaces) == 0) {
         struct ifaddrs *temp = interfaces;
         while (temp) {
-            if (temp->ifa_addr->sa_family == AF_INET) {
+            if (temp->ifa_addr && temp->ifa_addr->sa_family == AF_INET) {
                 NSString *ifName = [NSString stringWithUTF8String:temp->ifa_name];
                 if ([ifName isEqualToString:@"en0"] || [ifName isEqualToString:@"en1"]) {
                     address = [NSString stringWithUTF8String:inet_ntoa(((struct sockaddr_in *)temp->ifa_addr)->sin_addr)];
@@ -171,6 +227,11 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
 @interface LookinMCPBridge ()
 @property (nonatomic, strong) LKMCPHTTPServer *server;
+@property (nonatomic, copy) NSString *sessionId;
+@property (nonatomic) NSTimeInterval startedAt;
+// UIKit 和索引均只在主线程访问。索引不持有视图。
+@property (nonatomic, strong) NSMapTable<NSString *, UIView *> *viewsById;
+@property (nonatomic, strong) NSMapTable<UIView *, NSString *> *idsByView;
 @end
 
 @implementation LookinMCPBridge
@@ -184,21 +245,61 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
 + (void)load {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[LookinMCPBridge shared] start];
+        LookinMCPBridge *bridge = [LookinMCPBridge shared];
+        if (!bridge.server.isRunning) [bridge start];
     });
 }
 
 - (instancetype)init {
     if (self = [super init]) {
         _server = [[LKMCPHTTPServer alloc] init];
+        [self resetSession];
         [self setupRoutes];
     }
     return self;
 }
 
 - (void)start { [self startWithPort:56780]; }
-- (void)startWithPort:(uint16_t)port { self.server.port = port; [self.server start]; }
-- (void)stop { [self.server stop]; }
+- (void)startWithPort:(uint16_t)port { [self configurePort:port token:nil]; }
+- (void)startWithPort:(uint16_t)port wiFiToken:(NSString *)token {
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    if (token.length < 32 || token.length > 256 || [token rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) {
+        NSLog(@"[LookinMCP] Wi-Fi not enabled: provide a random ASCII token (32–256 characters)");
+        return;
+    }
+    [self configurePort:port token:token];
+}
+
+- (void)configurePort:(uint16_t)port token:(nullable NSString *)token {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self configurePort:port token:token]; });
+        return;
+    }
+    if (self.server.isRunning && self.server.port == port &&
+        (self.server.wiFiToken == token || [self.server.wiFiToken isEqualToString:token])) return;
+    if (self.server.isRunning) [self.server stop];
+    self.server.port = port;
+    self.server.wiFiToken = token;
+    [self resetSession];
+    [self.server start];
+}
+
+- (void)stop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self stop]; });
+        return;
+    }
+    [self.server stop];
+    [self resetSession];
+}
+
+- (void)resetSession {
+    self.sessionId = NSUUID.UUID.UUIDString;
+    self.startedAt = NSProcessInfo.processInfo.systemUptime;
+    self.viewsById = [NSMapTable strongToWeakObjectsMapTable];
+    self.idsByView = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                          valueOptions:NSPointerFunctionsStrongMemory];
+}
 
 // ============================================================
 #pragma mark - 路由设置
@@ -213,14 +314,17 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
     // GET /hierarchy?maxDepth=3&skipSystem=true
     [self.server GET:@"/hierarchy" handler:^NSDictionary *(NSDictionary *params) {
-        NSInteger maxDepth = params[@"maxDepth"] ? [params[@"maxDepth"] integerValue] : -1;
+        NSInteger maxDepth = params[@"maxDepth"] ? MAX(0, MIN(20, [params[@"maxDepth"] integerValue])) : 8;
+        NSInteger maxNodes = params[@"maxNodes"] ? MAX(1, MIN(2000, [params[@"maxNodes"] integerValue])) : 500;
         BOOL skipSystem = params[@"skipSystem"] ? [params[@"skipSystem"] boolValue] : NO;
-        return [ws handleHierarchy:maxDepth skipSystem:skipSystem];
+        return [ws handleHierarchy:maxDepth skipSystem:skipSystem maxNodes:maxNodes];
     }];
 
-    // GET /children?address=0x...  (按需加载子视图，只返回一层)
+    // GET /children?address=<view ID>&offset=0&limit=100
     [self.server GET:@"/children" handler:^NSDictionary *(NSDictionary *params) {
-        return [ws handleChildren:params[@"address"]];
+        NSInteger offset = MAX(0, [params[@"offset"] integerValue]);
+        NSInteger limit = params[@"limit"] ? MAX(1, MIN(200, [params[@"limit"] integerValue])) : 100;
+        return [ws handleChildren:params[@"address"] offset:offset limit:limit];
     }];
 
     [self.server GET:@"/inspect" handler:^NSDictionary *(NSDictionary *params) {
@@ -262,34 +366,45 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
         @"osVersion": [NSString stringWithFormat:@"iOS %@", device.systemVersion],
         @"screenSize": @{@"w": @(screen.bounds.size.width), @"h": @(screen.bounds.size.height)},
         @"screenScale": @(screen.scale),
-        @"lookinServerVersion": @"LookinMCPBridge 1.1.0"
+        @"lookinServerVersion": @"LookinMCPBridge 1.2.0",
+        @"sessionId": self.sessionId,
+        @"uptime": @(NSProcessInfo.processInfo.systemUptime - self.startedAt)
     };
 }
 
 /// 核心优化：支持 maxDepth 限制递归深度，超出深度只返回子视图计数
-- (NSDictionary *)handleHierarchy:(NSInteger)maxDepth skipSystem:(BOOL)skipSystem {
+- (NSDictionary *)handleHierarchy:(NSInteger)maxDepth skipSystem:(BOOL)skipSystem maxNodes:(NSInteger)maxNodes {
     NSMutableArray *windows = [NSMutableArray array];
+    NSInteger remaining = maxNodes;
+    BOOL budgetExceeded = NO;
     for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        [windows addObject:[self serializeView:window depth:0 maxDepth:maxDepth skipSystem:skipSystem]];
+        if (remaining == 0) { budgetExceeded = YES; break; }
+        [windows addObject:[self serializeView:window depth:0 maxDepth:maxDepth skipSystem:skipSystem
+                                    remaining:&remaining budgetExceeded:&budgetExceeded]];
     }
-    return @{@"windows": windows};
+    return @{@"windows": windows, @"budgetExceeded": @(budgetExceeded)};
 }
 
 /// 按需加载：只返回指定视图的直接子视图（一层），用于懒加载展开
-- (NSDictionary *)handleChildren:(NSString *)addressStr {
+- (NSDictionary *)handleChildren:(NSString *)addressStr offset:(NSInteger)offset limit:(NSInteger)limit {
     UIView *view = [self viewFromAddress:addressStr];
-    if (!view) return @{@"error": @"View not found"};
+    if (!view) return @{@"error": @"View ID 已失效，请刷新视图层级"};
 
-    NSMutableArray *children = [NSMutableArray array];
-    for (UIView *sub in view.subviews) {
-        [children addObject:[self serializeViewCompact:sub]];
+    NSArray<UIView *> *subviews = view.subviews;
+    NSUInteger start = MIN((NSUInteger)offset, subviews.count);
+    NSUInteger end = start + MIN((NSUInteger)limit, subviews.count - start);
+    NSMutableArray *children = [NSMutableArray arrayWithCapacity:end - start];
+    for (NSUInteger i = start; i < end; i++) {
+        [children addObject:[self serializeViewCompact:subviews[i]]];
     }
-    return @{@"address": addressStr, @"childCount": @(view.subviews.count), @"children": children};
+    NSMutableDictionary *result = [@{@"address": addressStr, @"childCount": @(subviews.count), @"children": children} mutableCopy];
+    if (end < subviews.count) result[@"nextOffset"] = @(end);
+    return result;
 }
 
 - (NSDictionary *)handleInspect:(NSString *)addressStr {
     UIView *view = [self viewFromAddress:addressStr];
-    if (!view) return @{@"error": @"View not found"};
+    if (!view) return @{@"error": @"View ID 已失效，请刷新视图层级"};
     return [self detailForView:view];
 }
 
@@ -304,7 +419,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
 - (NSDictionary *)handleConstraints:(NSString *)addressStr {
     UIView *view = [self viewFromAddress:addressStr];
-    if (!view) return @{@"error": @"View not found"};
+    if (!view) return @{@"error": @"View ID 已失效，请刷新视图层级"};
 
     NSMutableArray *constraints = [NSMutableArray array];
     for (NSLayoutConstraint *c in view.constraints) {
@@ -315,7 +430,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
 - (NSDictionary *)handleDiagnose:(NSString *)addressStr {
     UIView *view = [self viewFromAddress:addressStr];
-    if (!view) return @{@"error": @"View not found"};
+    if (!view) return @{@"error": @"View ID 已失效，请刷新视图层级"};
 
     NSMutableArray *issues = [NSMutableArray array];
     NSMutableArray *suggestions = [NSMutableArray array];
@@ -370,11 +485,13 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 // ============================================================
 
 /// 完整序列化（带深度控制）
-- (NSDictionary *)serializeView:(UIView *)view depth:(NSInteger)depth maxDepth:(NSInteger)maxDepth skipSystem:(BOOL)skipSystem {
+- (NSDictionary *)serializeView:(UIView *)view depth:(NSInteger)depth maxDepth:(NSInteger)maxDepth
+                     skipSystem:(BOOL)skipSystem remaining:(NSInteger *)remaining budgetExceeded:(BOOL *)budgetExceeded {
+    --(*remaining);
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     NSString *cls = NSStringFromClass([view class]);
     dict[@"cls"] = cls;                                                    // 缩短 key 名
-    dict[@"addr"] = [NSString stringWithFormat:@"%p", view];
+    dict[@"addr"] = [self identifierForView:view];
     dict[@"frame"] = [self compactFrame:view.frame];                       // "x,y,w,h" 紧凑格式
     
     // 只在非默认值时输出，减少 JSON 体积
@@ -419,11 +536,16 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
         BOOL isSystem = [cls hasPrefix:@"_UI"] || [cls hasPrefix:@"UITransition"] || [cls hasPrefix:@"UIDropShadow"];
         if (skipSystem && isSystem && depth > 1) {
             dict[@"collapsed"] = @YES;
-            dict[@"descendantCount"] = @([self countDescendants:view]);
         } else {
-            NSMutableArray *subs = [NSMutableArray arrayWithCapacity:subCount];
+            NSMutableArray *subs = [NSMutableArray arrayWithCapacity:MIN(subCount, *remaining)];
             for (UIView *sub in view.subviews) {
-                [subs addObject:[self serializeView:sub depth:depth + 1 maxDepth:maxDepth skipSystem:skipSystem]];
+                if (*remaining == 0) {
+                    *budgetExceeded = YES;
+                    dict[@"budgetTruncated"] = @YES;
+                    break;
+                }
+                [subs addObject:[self serializeView:sub depth:depth + 1 maxDepth:maxDepth skipSystem:skipSystem
+                                         remaining:remaining budgetExceeded:budgetExceeded]];
             }
             dict[@"subs"] = subs;
         }
@@ -436,7 +558,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 - (NSDictionary *)serializeViewCompact:(UIView *)view {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     dict[@"cls"] = NSStringFromClass([view class]);
-    dict[@"addr"] = [NSString stringWithFormat:@"%p", view];
+    dict[@"addr"] = [self identifierForView:view];
     dict[@"frame"] = [self compactFrame:view.frame];
     dict[@"subCount"] = @(view.subviews.count);
     if (view.hidden) dict[@"hidden"] = @YES;
@@ -462,7 +584,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 - (NSDictionary *)detailForView:(UIView *)view {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     dict[@"cls"] = NSStringFromClass([view class]);
-    dict[@"addr"] = [NSString stringWithFormat:@"%p", view];
+    dict[@"addr"] = [self identifierForView:view];
     dict[@"classChain"] = [self classChainForClass:[view class]];
     dict[@"frame"] = [self dictFromRect:view.frame];
     dict[@"bounds"] = [self dictFromRect:view.bounds];
@@ -586,7 +708,7 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
         if (!onlyVisible || (!view.hidden && view.alpha > 0)) {
             [results addObject:@{
                 @"cls": cls,
-                @"addr": [NSString stringWithFormat:@"%p", view],
+                @"addr": [self identifierForView:view],
                 @"frame": [self compactFrame:view.frame],
                 @"path": currentPath
             }];
@@ -599,21 +721,20 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
     }
 }
 
-- (NSInteger)countDescendants:(UIView *)view {
-    NSInteger count = view.subviews.count;
-    for (UIView *sub in view.subviews) {
-        count += [self countDescendants:sub];
+- (NSString *)identifierForView:(UIView *)view {
+    NSString *identifier = [self.idsByView objectForKey:view];
+    if (!identifier) {
+        identifier = NSUUID.UUID.UUIDString;
+        [self.idsByView setObject:identifier forKey:view];
+        [self.viewsById setObject:view forKey:identifier];
     }
-    return count;
+    return identifier;
 }
 
 - (UIView *)viewFromAddress:(NSString *)addressStr {
-    if (!addressStr || addressStr.length == 0) return nil;
-    unsigned long long address = 0;
-    NSScanner *scanner = [NSScanner scannerWithString:addressStr];
-    [scanner scanHexLongLong:&address];
-    if (address == 0) return nil;
-    return (__bridge UIView *)(void *)address;
+    if (!addressStr.length) return nil;
+    UIView *view = [self.viewsById objectForKey:addressStr];
+    return (view.window || [view isKindOfClass:UIWindow.class]) ? view : nil;
 }
 
 - (UIViewController *)findViewController:(UIView *)view {

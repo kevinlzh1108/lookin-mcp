@@ -29,7 +29,7 @@ mcpServers:
     command: npx
     args:
       - -y
-      - @kevinli1108/lookin-mcp
+      - "@kevinli1108/lookin-mcp"
 ```
 
 **Cursor** — 在 `.cursor/mcp.json` 中添加：
@@ -66,7 +66,7 @@ mcpServers:
 
 > "获取当前页面的视图层级"
 > "找到所有 UILabel 并告诉我文本内容"
-> "诊断一下地址 0x... 的视图为什么不显示"
+> "诊断一下刚才返回的视图 ID 为什么不显示"
 
 **就这么简单。** USB 真机会自动连接，无需手动配置。
 
@@ -78,9 +78,15 @@ mcpServers:
 |------|--------|------|
 | `LOOKIN_HOST` | `127.0.0.1` | iOS 设备 IP（WiFi 直连时使用） |
 | `LOOKIN_PORT` | `56780` | HTTP Server 端口 |
-| `LOOKIN_USB` | `true` | 自动 USB 转发（设为 `false` 关闭） |
+| `LOOKIN_USB` | `true` | 仅在默认本地连接下自动尝试 USB 转发 |
+| `LOOKIN_TOKEN` | 未设置 | Wi-Fi 连接的 Bearer token；需与 iOS 端一致 |
 
-WiFi 直连示例：
+Wi-Fi 直连默认关闭。确需开启时，只在可信网络和 Debug 构建中，
+调用 `[[LookinMCPBridge shared] startWithPort:56780 wiFiToken:token]`。
+使用随机生成、至少 32 字符的 token（字母、数字或 `-._~`），不要将实际 token 提交到仓库。
+token 不是加密：Wi-Fi 使用 HTTP。公共网络请改用 USB。
+
+客户端配置示例（将占位符替换为实际 token，配置文件仅保存在本地）：
 ```yaml
 mcpServers:
   - name: lookin-mcp
@@ -89,13 +95,15 @@ mcpServers:
     env:
       LOOKIN_HOST: "192.168.1.100"
       LOOKIN_USB: "false"
+      LOOKIN_TOKEN: "<本机保存的匹配 token>"
 ```
 
-## 提供的工具（10 个）
+## 常用工具
 
 | 工具 | 说明 |
 |------|------|
-| `get_view_hierarchy` | 获取完整视图层级树 |
+| `get_view_hierarchy` | 查看视图层级，可指定 `maxDepth` 和 `maxNodes`（默认 500 个节点） |
+| `get_children` | 按视图 ID 查看直属子视图，支持 `offset` 和 `limit` 分页 |
 | `inspect_view` | 查看视图详细属性 |
 | `find_views` | 按类名搜索视图 |
 | `get_constraints` | 获取 Auto Layout 约束 |
@@ -116,6 +124,12 @@ mcpServers:
 1. iOS 端的 `LookinMCPBridge` 在 DEBUG 模式下启动一个轻量 HTTP Server（端口 56780）
 2. MCP Server 通过 HTTP 请求获取视图数据，转换为 AI 友好的文本格式
 3. 真机通过 `iproxy` 将 USB 连接映射为本地端口，无需 WiFi
+
+## 从源码测试
+
+`npm ci && npm test` 编译并运行 Node.js 回归测试。`npm run test:device` 在启动集成了
+新版 Bridge 的 App 后检查设备连接。测试本分支里的服务时，用 `node dist/index.js`，
+不要用 `npx` 下载已发布的版本。升级时请一起更新 Node.js 服务和 iOS Bridge。
 
 ## License
 

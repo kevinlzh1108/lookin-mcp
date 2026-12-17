@@ -27,7 +27,7 @@ interface ViewNode {
   subCount: number;
   truncated?: boolean;     // 被 maxDepth 截断
   collapsed?: boolean;     // 系统视图被折叠
-  descendantCount?: number;
+  budgetTruncated?: boolean;
   subs?: ViewNode[];
 }
 
@@ -105,7 +105,7 @@ export class LookinBridge {
   private host: string;
   private port: number;
 
-  constructor(host: string = "127.0.0.1", port: number = 56780) {
+  constructor(host: string = "127.0.0.1", port: number = 56780, private readonly token?: string) {
     this.host = host;
     this.port = port;
     this.baseURL = `http://${host}:${port}`;
@@ -126,9 +126,10 @@ export class LookinBridge {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
     try {
-      const response = await fetch(url, { signal: controller.signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      return (await response.json()) as T;
+      const response = await fetch(url, { signal: controller.signal, headers: this.token ? { Authorization: `Bearer ${this.token}` } : undefined, redirect: "error" });
+      const data = (await response.json()) as T & { error?: string };
+      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}: ${response.statusText}`);
+      return data;
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
         throw new Error(`连接超时 - 无法连接到 ${url}。请确保 iOS App 正在运行且已集成 LookinMCPBridge。`);
@@ -170,10 +171,11 @@ export class LookinBridge {
       if (node.truncated) {
         result += `${pad}  ... (${node.subCount} children, use inspect or get_children to expand)\n`;
       } else if (node.collapsed) {
-        result += `${pad}  ... (${node.descendantCount} system views collapsed)\n`;
+        result += `${pad}  ... (system subtree collapsed, use get_children to expand)\n`;
       } else if (node.subs && node.subs.length > 0) {
         result += this.formatHierarchy(node.subs, indent + 1);
       }
+      if (node.budgetTruncated) result += `${pad}  ... (node budget reached, use get_children to expand)\n`;
     }
     return result;
   }
@@ -252,7 +254,7 @@ export class LookinBridge {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2000);
     try {
-      const response = await fetch(url, { signal: controller.signal });
+      const response = await fetch(url, { signal: controller.signal, headers: this.token ? { Authorization: `Bearer ${this.token}` } : undefined, redirect: "error" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = (await response.json()) as AppInfo & { sessionId?: string; uptime?: number };
       return { sessionId: data.sessionId ?? "unknown", uptime: data.uptime ?? 0 };
@@ -282,12 +284,12 @@ export class LookinBridge {
     }
   }
 
-  async getViewHierarchy(maxDepth?: number, collapseSystem: boolean = true): Promise<string> {
+  async getViewHierarchy(maxDepth?: number, collapseSystem: boolean = true, maxNodes = 500): Promise<string> {
     // 默认 maxDepth=8，防止超大层级
     const depth = maxDepth ?? 8;
     const skipSystem = collapseSystem ? "true" : "false";
-    const data = await this.request<{ windows: ViewNode[] }>(
-      `/hierarchy?maxDepth=${depth}&skipSystem=${skipSystem}`
+    const data = await this.request<{ windows: ViewNode[]; budgetExceeded?: boolean }>(
+      `/hierarchy?maxDepth=${depth}&skipSystem=${skipSystem}&maxNodes=${maxNodes}`
     );
     const nodes = data.windows;
     if (!nodes || nodes.length === 0) return "当前没有可见的 UIWindow。";
@@ -296,15 +298,16 @@ export class LookinBridge {
     let result = `=== View Hierarchy (depth≤${depth}, ${total} nodes) ===\n\n`;
     result += this.formatHierarchy(nodes);
 
+    if (data.budgetExceeded) result += `\n已达到节点预算（${maxNodes}），可用 get_children 分页展开。\n`;
     if (total > 200) {
       result += `\n提示: 共 ${total} 个节点。可用 inspect_view 查看详情，或用 find_views 搜索特定视图。`;
     }
     return result;
   }
 
-  async getChildren(address: string): Promise<string> {
-    const data = await this.request<{ address: string; childCount: number; children: ViewNode[] }>(
-      `/children?address=${encodeURIComponent(address)}`
+  async getChildren(address: string, offset = 0, limit = 100): Promise<string> {
+    const data = await this.request<{ address: string; childCount: number; children: ViewNode[]; nextOffset?: number }>(
+      `/children?address=${encodeURIComponent(address)}&offset=${offset}&limit=${limit}`
     );
     if (data.childCount === 0) return `该视图没有子视图。`;
 
@@ -318,12 +321,12 @@ export class LookinBridge {
       line += ` (${child.subCount} children)`;
       result += line + "\n";
     }
+    if (data.nextOffset !== undefined) result += `\n下一页：offset=${data.nextOffset}\n`;
     return result;
   }
 
   async inspectView(address: string): Promise<string> {
     const detail = await this.request<ViewDetail>(`/inspect?address=${encodeURIComponent(address)}`);
-    if ((detail as any).error) return `错误: ${(detail as any).error}`;
     return this.formatViewDetail(detail);
   }
 
@@ -347,7 +350,6 @@ export class LookinBridge {
     const data = await this.request<{ constraints: ConstraintInfo[] }>(
       `/constraints?address=${encodeURIComponent(address)}`
     );
-    if ((data as any).error) return `错误: ${(data as any).error}`;
     const constraints = data.constraints;
     if (!constraints || constraints.length === 0) return "该视图没有约束。";
 
@@ -367,7 +369,6 @@ export class LookinBridge {
       suggestions: string[];
       issueCount: number;
     }>(`/diagnose?address=${encodeURIComponent(address)}`);
-    if ((d as any).error) return `错误: ${(d as any).error}`;
 
     let result = `=== 诊断: ${d.view.cls} (${d.view.addr}) ===\n`;
     result += `Frame: ${d.view.frame}\n\n`;
@@ -408,7 +409,6 @@ function countAllNodes(nodes: ViewNode[]): number {
     if (node.subs) count += countAllNodes(node.subs);
     // 被截断或折叠的节点，加上子视图计数
     else if (node.truncated) count += node.subCount;
-    else if (node.collapsed && node.descendantCount) count += node.descendantCount;
   }
   return count;
 }

@@ -63,8 +63,8 @@
         ▼
   ┌─ AI 助手 ─────────────────────────────────────────────────────┐
   │  1. 调用 find_views("UIButton") 查找所有按钮                    │
-  │  2. 调用 diagnose_view("0x...") 诊断目标按钮                   │
-  │  3. 调用 get_constraints("0x...") 获取约束信息                  │
+  │  2. 调用 diagnose_view("view-id") 诊断目标按钮                   │
+  │  3. 调用 get_constraints("view-id") 获取约束信息                  │
   │  4. 综合分析，给出结论和修复建议                                  │
   └───────────────────────────────────────────────────────────────┘
         │                    │                    │
@@ -96,7 +96,7 @@ smartConnect()
     └─ 全部失败 → 返回详细错误信息和排查建议
 ```
 
-**Session 追踪**：通过 `sessionId` 自动检测 App 是否重启，实现无感重连。
+**Session 追踪**：通过 `sessionId` 检测新会话。视图 ID 只在当前会话、且视图仍存在时有效。
 
 ---
 
@@ -193,7 +193,7 @@ UIWindow
 以 `_UI`、`UITransition`、`UIDropShadow` 开头的系统内部视图自动折叠：
 
 ```
-UINavigationBar (0x7f...)
+UINavigationBar (view-id)
   ... (23 system views collapsed)  ← 折叠标记
 ```
 
@@ -204,16 +204,16 @@ MCP Server 将 iOS 端返回的 JSON 数据转换为 **AI 友好的文本格式*
 ```
 === View Hierarchy (depth≤8, 156 nodes) ===
 
-UIWindow (0x7f8b2f00a400) [0,0 393x852]
-  UIView (0x7f8b2f00d000) [0,88 393x764] vc=HomeViewController
-    UIScrollView (0x7f8b2f00e800) [0,0 393x764]
-      UILabel (0x7f8b2f00f600) [20,10 200x20] "欢迎回来"
-      UIButton (0x7f8b2f010400) [100,500 200x44] title="登录" ZERO_SIZE
+UIWindow (view-id) [0,0 393x852]
+  UIView (view-id) [0,88 393x764] vc=HomeViewController
+    UIScrollView (view-id) [0,0 393x764]
+      UILabel (view-id) [20,10 20view-id] "欢迎回来"
+      UIButton (view-id) [100,500 20view-id] title="登录" ZERO_SIZE
 ```
 
 **格式化特点**：
 - 树形缩进，层级一目了然
-- 关键属性内联显示（地址、frame、文本）
+- 关键属性内联显示（视图 ID、frame、文本）
 - 异常状态高亮标记（`HIDDEN`、`ZERO_SIZE`）
 - 节点总数统计，超过 200 个时提示使用精确搜索
 
@@ -313,7 +313,7 @@ LookinMCPBridge.m
   "mcpServers": {
     "lookin-mcp": {
       "command": "npx",
-      "args": ["-y", "lookin-mcp"]
+      "args": ["-y", "@kevinli1108/lookin-mcp"]
     }
   }
 }
@@ -324,7 +324,7 @@ LookinMCPBridge.m
 mcpServers:
   - name: lookin-mcp
     command: npx
-    args: ["-y", "lookin-mcp"]
+    args: ["-y", "@kevinli1108/lookin-mcp"]
 ```
 
 **VSCode Copilot**（`.vscode/mcp.json`）：
@@ -334,7 +334,7 @@ mcpServers:
     "lookin-mcp": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "lookin-mcp"]
+      "args": ["-y", "@kevinli1108/lookin-mcp"]
     }
   }
 }
@@ -359,8 +359,8 @@ mcpServers:
 
 AI 自动执行:
   1. find_views("UIButton") → 找到所有按钮
-  2. diagnose_view("0x7f8b...") → 发现 frame 宽高为 0
-  3. get_constraints("0x7f8b...") → 发现缺少宽高约束
+  2. diagnose_view("view-id") → 发现 frame 宽高为 0
+  3. get_constraints("view-id") → 发现缺少宽高约束
 
 AI 结论:
   "登录按钮的 frame 为 (100, 500, 0, 0)，宽高均为 0。
@@ -392,8 +392,8 @@ AI 输出:
 用户: 这个视图的约束有什么问题？
 
 AI 自动执行:
-  1. inspect_view("0x...") → 获取视图详情
-  2. get_constraints("0x...") → 获取所有约束
+  1. inspect_view("view-id") → 获取视图详情
+  2. get_constraints("view-id") → 获取所有约束
 
 AI 分析:
   "发现 2 个潜在问题：
@@ -421,7 +421,7 @@ AI 分析:
 | 措施 | 说明 |
 |------|------|
 | `#ifdef DEBUG` | 整个 iOS 端代码仅在 DEBUG 模式编译，Release 包零开销 |
-| 本地监听 | HTTP Server 监听 `INADDR_ANY`，但实际仅通过 localhost 或 USB 访问 |
+| 本地监听 | 默认仅绑定回环。Wi-Fi 需显式开启并使用 token；HTTP 不加密，仅限可信网络 |
 | 无敏感数据 | 仅传输 UI 结构信息（类名、frame、约束），不涉及用户数据 |
 | 无持久化 | 不保存任何数据到磁盘 |
 | 进程隔离 | MCP Server 作为独立进程运行，不影响 App 稳定性 |
@@ -515,7 +515,7 @@ Lookin MCP 通过将 iOS 运行时视图数据接入 AI 助手，开创了一种
 | 许可证 | MIT |
 | 运行环境 | Node.js >= 18 |
 | 总代码量 | ~1200 行 |
-| npm | `npx -y lookin-mcp` |
+| npm | `npx -y @kevinli1108/lookin-mcp` |
 
 ---
 

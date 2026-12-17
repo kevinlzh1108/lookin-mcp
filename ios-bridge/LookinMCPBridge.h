@@ -25,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 指定端口启动
 - (void)startWithPort:(uint16_t)port;
 
+/// 显式启用 Wi-Fi；仅在可信网络上使用，HTTP 不加密。token 至少 32 个 ASCII 安全字符。
+- (void)startWithPort:(uint16_t)port wiFiToken:(NSString *)token;
+
 /// 停止 HTTP Server
 - (void)stop;
 
