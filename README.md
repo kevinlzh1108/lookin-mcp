@@ -29,7 +29,7 @@ mcpServers:
     command: npx
     args:
       - -y
-      - lookin-mcp
+      - @kevinli1108/lookin-mcp
 ```
 
 **Cursor** — 在 `.cursor/mcp.json` 中添加：
@@ -39,7 +39,7 @@ mcpServers:
   "mcpServers": {
     "lookin-mcp": {
       "command": "npx",
-      "args": ["-y", "lookin-mcp"]
+      "args": ["-y", "@kevinli1108/lookin-mcp"]
     }
   }
 }
@@ -53,7 +53,7 @@ mcpServers:
     "lookin-mcp": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "lookin-mcp"]
+      "args": ["-y", "@kevinli1108/lookin-mcp"]
     }
   }
 }
@@ -85,7 +85,7 @@ WiFi 直连示例：
 mcpServers:
   - name: lookin-mcp
     command: npx
-    args: ["-y", "lookin-mcp"]
+    args: ["-y", "@kevinli1108/lookin-mcp"]
     env:
       LOOKIN_HOST: "192.168.1.100"
       LOOKIN_USB: "false"
